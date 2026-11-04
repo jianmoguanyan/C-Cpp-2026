@@ -1,4 +1,4 @@
-#define NOMINMAX // 必须放在最前面，防止 Windows.h 的 min/max 宏冲突
+#define NOMINMAX // 防止 Windows.h 的 min/max 宏与 C++ 标准库发生冲突
 #include <graphics.h>
 #include <conio.h>
 #include <windows.h>
@@ -13,22 +13,24 @@ const int BOARD_SIZE = 15;
 const int INF = 99999999;
 
 int board[BOARD_SIZE][BOARD_SIZE] = { 0 };
-int currentPlayer = 1; // 1:黑棋(人), 2:白棋(AI)
+int currentPlayer = 1; // 1为黑棋(玩家)，2为白棋(AI)
 
-// ==================== 核心升级：Zobrist 哈希与置换表 ====================
 uint64_t zobristTable[BOARD_SIZE][BOARD_SIZE][2];
 uint64_t currentHash = 0;
 
 struct TTEntry {
     int depth;     // 搜索深度
     int score;     // 评估分数
-    int flag;      // 0: 精确值, 1: 下界(Alpha), 2: 上界(Beta)
-    int bestR;     // 记录该局面下的最佳落子行
-    int bestC;     // 记录该局面下的最佳落子列
+    int flag;      // 0:精确值 1:下界 2:上界
+    int bestR;     // 该局面的最佳落子行
+    int bestC;     // 该局面的最佳落子列
 };
-const int TT_SIZE = 1 << 20; // 约 100 万个桶
+
+// 置换表（哈希桶），用于缓存搜索过的局面，避免重复计算
+const int TT_SIZE = 1 << 20;
 TTEntry tt[TT_SIZE];
 
+// 初始化 Zobrist 哈希表和置换表
 void initZobrist() {
     srand((unsigned int)time(0));
     for (int r = 0; r < BOARD_SIZE; r++) {
@@ -37,7 +39,7 @@ void initZobrist() {
             zobristTable[r][c][1] = ((uint64_t)rand() << 32) | rand();
         }
     }
-    // 初始化置换表，防止读取未初始化的坐标垃圾值
+    // 将置换表中的最佳坐标初始化为 -1，防止读取未初始化的随机值导致落子错误
     memset(tt, 0, sizeof(tt));
     for (int i = 0; i < TT_SIZE; i++) {
         tt[i].bestR = -1;
@@ -45,17 +47,21 @@ void initZobrist() {
     }
 }
 
-// ==================== 核心逻辑：胜负判断 ====================
+// 检查落子后是否连成五子
 bool checkWin(int row, int col, int player) {
+    // 四个方向向量：横、竖、左上右下、右上左下
     int dirs[4][2] = { {0, 1}, {1, 0}, {1, 1}, {1, -1} };
     for (int i = 0; i < 4; i++) {
         int count = 1;
         int dr = dirs[i][0], dc = dirs[i][1];
+
+        // 正向统计
         for (int step = 1; step <= 4; step++) {
             int r = row + dr * step, c = col + dc * step;
             if (r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE && board[r][c] == player) count++;
             else break;
         }
+        // 反向统计
         for (int step = 1; step <= 4; step++) {
             int r = row - dr * step, c = col - dc * step;
             if (r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE && board[r][c] == player) count++;
@@ -66,6 +72,7 @@ bool checkWin(int row, int col, int player) {
     return false;
 }
 
+// 检查棋盘是否已满
 bool checkDraw() {
     for (int r = 0; r < BOARD_SIZE; r++)
         for (int c = 0; c < BOARD_SIZE; c++)
@@ -73,10 +80,12 @@ bool checkDraw() {
     return true;
 }
 
-// ==================== 启发式评分 ====================
+// 评估某一方向上的棋型得分
 int evaluateDirection(int r, int c, int dr, int dc, int player) {
     int count = 1;
-    int openEnds = 0;
+    int openEnds = 0; // 两端是空位的数量
+
+    // 正向探测
     for (int step = 1; step < 5; step++) {
         int nr = r + dr * step, nc = c + dc * step;
         if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) break;
@@ -84,6 +93,7 @@ int evaluateDirection(int r, int c, int dr, int dc, int player) {
         else if (board[nr][nc] == 0) { openEnds++; break; }
         else break;
     }
+    // 反向探测
     for (int step = 1; step < 5; step++) {
         int nr = r - dr * step, nc = c - dc * step;
         if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) break;
@@ -92,27 +102,30 @@ int evaluateDirection(int r, int c, int dr, int dc, int player) {
         else break;
     }
 
+    // 根据不同连子数量和开放端打分
     if (count >= 5) return 1000000;
     if (count == 4) {
-        if (openEnds == 2) return 100000;
-        if (openEnds == 1) return 10000;
+        if (openEnds == 2) return 100000; // 活四
+        if (openEnds == 1) return 10000;  // 冲四
     }
     if (count == 3) {
-        if (openEnds == 2) return 8000;
-        if (openEnds == 1) return 1000;
+        if (openEnds == 2) return 8000;   // 活三
+        if (openEnds == 1) return 1000;   // 眠三
     }
     if (count == 2) {
-        if (openEnds == 2) return 800;
+        if (openEnds == 2) return 800;    // 活二
         if (openEnds == 1) return 100;
     }
     return 10;
 }
 
+// 计算某点在四个方向上的综合得分
 int evaluatePoint(int r, int c, int player) {
     return evaluateDirection(r, c, 0, 1, player) + evaluateDirection(r, c, 1, 0, player) +
         evaluateDirection(r, c, 1, 1, player) + evaluateDirection(r, c, 1, -1, player);
 }
 
+// 判断该点周围 2 格内是否有棋子，用于缩小搜索范围，提升效率
 bool hasNeighbor(int r, int c) {
     for (int i = -2; i <= 2; i++) {
         for (int j = -2; j <= 2; j++) {
@@ -129,6 +142,7 @@ struct Point {
     int r, c, score;
 };
 
+// 全局局势评估，计算当前局面对 AI 的有利程度
 int evaluateBoard() {
     int scoreAI = 0, scoreHuman = 0;
     for (int r = 0; r < BOARD_SIZE; r++) {
@@ -137,9 +151,11 @@ int evaluateBoard() {
             else if (board[r][c] == 1) scoreHuman += evaluatePoint(r, c, 1);
         }
     }
-    return scoreAI - (int)(scoreHuman * 1.2); // 防守权重略高
+    // 玩家分数乘 1.2，让 AI 稍偏重防守，避免只顾自己进攻而被偷家
+    return scoreAI - (int)(scoreHuman * 1.2);
 }
 
+// 生成候选着法，并按得分降序排列
 std::vector<Point> generateMoves() {
     std::vector<Point> moves;
     for (int r = 0; r < BOARD_SIZE; r++) {
@@ -151,17 +167,21 @@ std::vector<Point> generateMoves() {
             }
         }
     }
+    // 降序排序，优先搜索高分点，有利于 Alpha-Beta 尽早剪枝
     std::sort(moves.begin(), moves.end(), [](const Point& a, const Point& b) {
         return a.score > b.score;
         });
+    // 限制每层最多只搜前 12 个点，防止搜索树分支爆炸导致卡顿
     if (moves.size() > 12) moves.resize(12);
     return moves;
 }
 
-// ==================== 核心搜索算法 (Minimax + 置换表) ====================
+// Minimax 搜索（含 Alpha-Beta 剪枝和置换表查表）
 int minimax(int depth, int alpha, int beta, bool isMax) {
-    // 1. 查表
+    // 利用 Zobrist 哈希值定位置换表索引
     uint64_t index = currentHash & (TT_SIZE - 1);
+
+    // 如果在置换表中查到了更浅或同等深度算过的结果，直接复用，避免重复计算
     if (tt[index].depth >= depth) {
         if (tt[index].flag == 0) return tt[index].score;
         if (tt[index].flag == 1 && tt[index].score > alpha) alpha = tt[index].score;
@@ -174,7 +194,7 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
     std::vector<Point> moves = generateMoves();
     if (moves.empty()) return evaluateBoard();
 
-    // 2. 【核心升级】：如果表里记录了最佳着法，把它交换到第一位，优先搜索！
+    // 置换表中记录的最优着法往往是好棋，优先放到第一位搜索，能大幅提高剪枝效率
     if (tt[index].depth >= depth && tt[index].bestR != -1) {
         for (size_t i = 0; i < moves.size(); i++) {
             if (moves[i].r == tt[index].bestR && moves[i].c == tt[index].bestC) {
@@ -192,7 +212,7 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
             board[move.r][move.c] = 2;
             currentHash ^= zobristTable[move.r][move.c][1];
 
-            // 3. 【核心升级】：如果这步直接赢了，立刻返回，不再往下搜！带深度加分（赢得越快分越高）
+            // 直接连五则终止搜索，得分加上深度权重，保证 AI 会选择最快赢的路径
             if (checkWin(move.r, move.c, 2)) {
                 board[move.r][move.c] = 0;
                 currentHash ^= zobristTable[move.r][move.c][1];
@@ -210,7 +230,7 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
                 bestC = move.c;
             }
             alpha = (std::max)(alpha, eval);
-            if (beta <= alpha) break;
+            if (beta <= alpha) break; // 剪枝
         }
     }
     else {
@@ -218,7 +238,7 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
             board[move.r][move.c] = 1;
             currentHash ^= zobristTable[move.r][move.c][0];
 
-            // 如果玩家赢了，立刻返回极小值。带深度扣分（玩家赢得越快，AI 越难受）
+            // 玩家直接连五，终止搜索并返回极小值
             if (checkWin(move.r, move.c, 1)) {
                 board[move.r][move.c] = 0;
                 currentHash ^= zobristTable[move.r][move.c][0];
@@ -236,11 +256,11 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
                 bestC = move.c;
             }
             beta = (std::min)(beta, eval);
-            if (beta <= alpha) break;
+            if (beta <= alpha) break; // 剪枝
         }
     }
 
-    // 4. 存表，并保存最佳落子坐标
+    // 搜索结束，记录当前深度结果到置换表
     int flag = 0;
     if (bestScore <= alpha) flag = 2;
     else if (bestScore >= beta) flag = 1;
@@ -249,20 +269,23 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
     return bestScore;
 }
 
-// ==================== 迭代加深 ====================
+// 迭代加深，从浅层开始搜，利用时间限制保证出招速度
 Point aiMove() {
     bool empty = true;
     for (int r = 0; r < BOARD_SIZE; r++)
         for (int c = 0; c < BOARD_SIZE; c++)
             if (board[r][c] != 0) empty = false;
-    if (empty) return { 7, 7 };
+    if (empty) return { 7, 7 }; // 空盘直接落子天元
 
     Point bestMove = { -1, -1, -INF };
     auto startTime = std::chrono::high_resolution_clock::now();
 
+    // 搜素深度 2、4、6，如果浅层已经发现绝杀，就提前跳出
     for (int d = 2; d <= 6; d += 2) {
         auto now = std::chrono::high_resolution_clock::now();
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count();
+
+        // 如果累计思考时间超过 1.5 秒，中断加深，采用上一层的结论
         if (elapsed > 1500) break;
 
         int currentBestScore = -INF;
@@ -285,12 +308,13 @@ Point aiMove() {
         }
 
         if (currentBestMove.r != -1) bestMove = currentBestMove;
+        // 发现必杀，无需继续加深搜索
         if (bestMove.score > 900000) break;
     }
     return bestMove;
 }
 
-// ==================== 界面绘制 ====================
+// 绘制棋盘与星位
 void drawBoard() {
     setbkcolor(RGB(230, 190, 140));
     cleardevice();
@@ -306,6 +330,7 @@ void drawBoard() {
     }
 }
 
+// 绘制单颗棋子
 void drawStone(int row, int col, int player) {
     int x = OFFSET + col * GRID_SIZE;
     int y = OFFSET + row * GRID_SIZE;
@@ -315,7 +340,7 @@ void drawStone(int row, int col, int player) {
     fillcircle(x, y, GRID_SIZE / 2 - 2);
 }
 
-// ==================== 主函数 ====================
+// 主循环
 int main() {
     initZobrist();
     initgraph(660, 660);
@@ -325,6 +350,7 @@ int main() {
 
     ExMessage msg;
     while (true) {
+        // AI 回合
         if (currentPlayer == 2) {
             Point move = aiMove();
 
@@ -349,8 +375,10 @@ int main() {
             continue;
         }
 
+        // 玩家回合
         if (peekmessage(&msg, EM_MOUSE)) {
             if (msg.message == WM_LBUTTONDOWN) {
+                // 将鼠标像素坐标转换为棋盘数组索引
                 int col = (msg.x - OFFSET + GRID_SIZE / 2) / GRID_SIZE;
                 int row = (msg.y - OFFSET + GRID_SIZE / 2) / GRID_SIZE;
 
