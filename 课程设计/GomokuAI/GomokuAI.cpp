@@ -23,6 +23,8 @@ struct TTEntry {
     int depth;     // 搜索深度
     int score;     // 评估分数
     int flag;      // 0: 精确值, 1: 下界(Alpha), 2: 上界(Beta)
+    int bestR;     // 记录该局面下的最佳落子行
+    int bestC;     // 记录该局面下的最佳落子列
 };
 const int TT_SIZE = 1 << 20; // 约 100 万个桶
 TTEntry tt[TT_SIZE];
@@ -34,6 +36,12 @@ void initZobrist() {
             zobristTable[r][c][0] = ((uint64_t)rand() << 32) | rand();
             zobristTable[r][c][1] = ((uint64_t)rand() << 32) | rand();
         }
+    }
+    // 初始化置换表，防止读取未初始化的坐标垃圾值
+    memset(tt, 0, sizeof(tt));
+    for (int i = 0; i < TT_SIZE; i++) {
+        tt[i].bestR = -1;
+        tt[i].bestC = -1;
     }
 }
 
@@ -129,7 +137,7 @@ int evaluateBoard() {
             else if (board[r][c] == 1) scoreHuman += evaluatePoint(r, c, 1);
         }
     }
-    return scoreAI - (int)(scoreHuman * 1.2);
+    return scoreAI - (int)(scoreHuman * 1.2); // 防守权重略高
 }
 
 std::vector<Point> generateMoves() {
@@ -152,7 +160,7 @@ std::vector<Point> generateMoves() {
 
 // ==================== 核心搜索算法 (Minimax + 置换表) ====================
 int minimax(int depth, int alpha, int beta, bool isMax) {
-    // 1. 查表：如果当前局面算过了，直接返回
+    // 1. 查表
     uint64_t index = currentHash & (TT_SIZE - 1);
     if (tt[index].depth >= depth) {
         if (tt[index].flag == 0) return tt[index].score;
@@ -166,19 +174,41 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
     std::vector<Point> moves = generateMoves();
     if (moves.empty()) return evaluateBoard();
 
+    // 2. 【核心升级】：如果表里记录了最佳着法，把它交换到第一位，优先搜索！
+    if (tt[index].depth >= depth && tt[index].bestR != -1) {
+        for (size_t i = 0; i < moves.size(); i++) {
+            if (moves[i].r == tt[index].bestR && moves[i].c == tt[index].bestC) {
+                std::swap(moves[0], moves[i]);
+                break;
+            }
+        }
+    }
+
     int bestScore = isMax ? -INF : INF;
+    int bestR = -1, bestC = -1;
 
     if (isMax) {
         for (auto& move : moves) {
             board[move.r][move.c] = 2;
             currentHash ^= zobristTable[move.r][move.c][1];
 
+            // 3. 【核心升级】：如果这步直接赢了，立刻返回，不再往下搜！带深度加分（赢得越快分越高）
+            if (checkWin(move.r, move.c, 2)) {
+                board[move.r][move.c] = 0;
+                currentHash ^= zobristTable[move.r][move.c][1];
+                return 1000000 + depth * 100;
+            }
+
             int eval = minimax(depth - 1, alpha, beta, false);
 
             board[move.r][move.c] = 0;
             currentHash ^= zobristTable[move.r][move.c][1];
 
-            bestScore = (std::max)(bestScore, eval);
+            if (eval > bestScore) {
+                bestScore = eval;
+                bestR = move.r;
+                bestC = move.c;
+            }
             alpha = (std::max)(alpha, eval);
             if (beta <= alpha) break;
         }
@@ -188,22 +218,33 @@ int minimax(int depth, int alpha, int beta, bool isMax) {
             board[move.r][move.c] = 1;
             currentHash ^= zobristTable[move.r][move.c][0];
 
+            // 如果玩家赢了，立刻返回极小值。带深度扣分（玩家赢得越快，AI 越难受）
+            if (checkWin(move.r, move.c, 1)) {
+                board[move.r][move.c] = 0;
+                currentHash ^= zobristTable[move.r][move.c][0];
+                return -1000000 - depth * 100;
+            }
+
             int eval = minimax(depth - 1, alpha, beta, true);
 
             board[move.r][move.c] = 0;
             currentHash ^= zobristTable[move.r][move.c][0];
 
-            bestScore = (std::min)(bestScore, eval);
+            if (eval < bestScore) {
+                bestScore = eval;
+                bestR = move.r;
+                bestC = move.c;
+            }
             beta = (std::min)(beta, eval);
             if (beta <= alpha) break;
         }
     }
 
-    // 2. 存表
+    // 4. 存表，并保存最佳落子坐标
     int flag = 0;
     if (bestScore <= alpha) flag = 2;
     else if (bestScore >= beta) flag = 1;
-    tt[index] = { depth, bestScore, flag };
+    tt[index] = { depth, bestScore, flag, bestR, bestC };
 
     return bestScore;
 }
