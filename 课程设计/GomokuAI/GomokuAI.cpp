@@ -1,8 +1,10 @@
+#define NOMINMAX // 解决 max/min 宏冲突
 #include <graphics.h>
 #include <conio.h>
-#include <windows.h> 
+#include <windows.h>
 #include <vector>
 #include <algorithm>
+#include <chrono>
 
 const int GRID_SIZE = 40;
 const int OFFSET = 50;
@@ -43,7 +45,6 @@ bool checkDraw() {
 int evaluateDirection(int r, int c, int dr, int dc, int player) {
     int count = 1;
     int openEnds = 0;
-    // 正向
     for (int step = 1; step < 5; step++) {
         int nr = r + dr * step, nc = c + dc * step;
         if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) break;
@@ -51,7 +52,6 @@ int evaluateDirection(int r, int c, int dr, int dc, int player) {
         else if (board[nr][nc] == 0) { openEnds++; break; }
         else break;
     }
-    // 反向
     for (int step = 1; step < 5; step++) {
         int nr = r - dr * step, nc = c - dc * step;
         if (nr < 0 || nr >= BOARD_SIZE || nc < 0 || nc >= BOARD_SIZE) break;
@@ -93,8 +93,6 @@ bool hasNeighbor(int r, int c) {
     return false;
 }
 
-// ==================== 升级：Minimax + Alpha-Beta 剪枝 ====================
-
 struct Point {
     int r, c, score;
 };
@@ -108,92 +106,102 @@ int evaluateBoard() {
             else if (board[r][c] == 1) scoreHuman += evaluatePoint(r, c, 1);
         }
     }
-    // AI的分 - 人的分。人的分乘系数防止AI只顾自己下不管防守
-    return scoreAI - scoreHuman * 1.2;
+    return scoreAI - (int)(scoreHuman * 1.2); // 修复类型转换警告
 }
 
-// 生成候选步，并按分数排序（极大提升剪枝效率）
+// 生成候选步
 std::vector<Point> generateMoves() {
     std::vector<Point> moves;
     for (int r = 0; r < BOARD_SIZE; r++) {
         for (int c = 0; c < BOARD_SIZE; c++) {
             if (board[r][c] == 0 && hasNeighbor(r, c)) {
-                // 预估：自己下这里的得分 + 对手下这里的得分
                 int scoreSelf = evaluatePoint(r, c, 2);
                 int scoreOpp = evaluatePoint(r, c, 1);
-                moves.push_back({ r, c, scoreSelf + scoreOpp * 1.2 }); // 防守权重高
+                moves.push_back({ r, c, scoreSelf + (int)(scoreOpp * 1.2) }); // 修复类型转换警告
             }
         }
     }
-    // 从高到低排序，优先搜索好棋，加快剪枝
     std::sort(moves.begin(), moves.end(), [](const Point& a, const Point& b) {
         return a.score > b.score;
         });
 
-    // 限制候选点数量，防止分支爆炸 (只看前 12 个最好的点)
     if (moves.size() > 12) moves.resize(12);
     return moves;
 }
 
 // 极小化极大搜索算法
-// depth: 搜索深度，alpha: 己方下界，beta: 对方上界，isMax: 是否是 AI 回合
 int minimax(int depth, int alpha, int beta, bool isMax) {
     if (depth == 0) return evaluateBoard();
 
     std::vector<Point> moves = generateMoves();
-    if (moves.empty()) return evaluateBoard(); // 没地方下了
+    if (moves.empty()) return evaluateBoard();
 
-    if (isMax) { // AI 回合（找最高分）
+    if (isMax) {
         int maxEval = -99999999;
         for (auto& move : moves) {
             board[move.r][move.c] = 2;
             int eval = minimax(depth - 1, alpha, beta, false);
-            board[move.r][move.c] = 0; // 悔棋
+            board[move.r][move.c] = 0;
 
-            maxEval = std::max(maxEval, eval);
-            alpha = std::max(alpha, eval);
-            if (beta <= alpha) break; // Alpha-Beta 剪枝
+            maxEval = (std::max)(maxEval, eval); // 防宏冲突
+            alpha = (std::max)(alpha, eval);     // 防宏冲突
+            if (beta <= alpha) break;
         }
         return maxEval;
     }
-    else { // 玩家回合（找最低分，因为此时评估函数是对AI有利程度）
+    else {
         int minEval = 99999999;
         for (auto& move : moves) {
             board[move.r][move.c] = 1;
             int eval = minimax(depth - 1, alpha, beta, true);
-            board[move.r][move.c] = 0; // 悔棋
+            board[move.r][move.c] = 0;
 
-            minEval = std::min(minEval, eval);
-            beta = std::min(beta, eval);
-            if (beta <= alpha) break; // Alpha-Beta 剪枝
+            minEval = (std::min)(minEval, eval); // 防宏冲突
+            beta = (std::min)(beta, eval);       // 防宏冲突
+            if (beta <= alpha) break;
         }
         return minEval;
     }
 }
 
-// --- 正式 AI 决策 ---
+// --- 正式 AI 决策（加入迭代加深） ---
 Point aiMove() {
-    std::vector<Point> moves = generateMoves();
-    if (moves.empty()) return { 7, 7 }; // 第一手天元
+    bool empty = true;
+    for (int r = 0; r < BOARD_SIZE; r++)
+        for (int c = 0; c < BOARD_SIZE; c++)
+            if (board[r][c] != 0) empty = false;
+    if (empty) return { 7, 7 };
 
-    int bestScore = -99999999;
-    Point bestMove = moves[0];
-    int depth = 4; // 搜索深度（走一步看三步）。设为 4 一般能在 1 秒内出结果
+    Point bestMove = { -1, -1, -99999999 };
+    auto startTime = std::chrono::high_resolution_clock::now();
 
-    for (auto& move : moves) {
-        board[move.r][move.c] = 2;
-        int score = minimax(depth - 1, -99999999, 99999999, false);
-        board[move.r][move.c] = 0; // 悔棋
+    for (int d = 2; d <= 6; d += 2) {
+        auto now = std::chrono::high_resolution_clock::now();
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count();
+        if (elapsed > 1500) break;
 
-        if (score > bestScore) {
-            bestScore = score;
-            bestMove = move;
+        int currentBestScore = -99999999;
+        Point currentBestMove = { -1, -1, -99999999 };
+
+        std::vector<Point> moves = generateMoves();
+        for (auto& move : moves) {
+            board[move.r][move.c] = 2;
+            int score = minimax(d - 1, -99999999, 99999999, false);
+            board[move.r][move.c] = 0;
+
+            if (score > currentBestScore) {
+                currentBestScore = score;
+                currentBestMove = { move.r, move.c, score };
+            }
         }
+
+        if (currentBestMove.r != -1) bestMove = currentBestMove;
+        if (bestMove.score > 900000) break;
     }
     return bestMove;
 }
 
-// --- 界面绘制部分保持不变 ---
+// --- 界面绘制与主函数 ---
 void drawBoard() {
     setbkcolor(RGB(230, 190, 140));
     cleardevice();
@@ -227,7 +235,6 @@ int main() {
     ExMessage msg;
     while (true) {
         if (currentPlayer == 2) {
-            Sleep(100); // 给 AI 一点点思考时间
             Point move = aiMove();
 
             if (move.r != -1) {
