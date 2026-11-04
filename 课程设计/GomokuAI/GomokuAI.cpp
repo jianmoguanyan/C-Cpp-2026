@@ -1,19 +1,43 @@
-#define NOMINMAX // 解决 max/min 宏冲突
+#define NOMINMAX // 必须放在最前面，防止 Windows.h 的 min/max 宏冲突
 #include <graphics.h>
 #include <conio.h>
 #include <windows.h>
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 
 const int GRID_SIZE = 40;
 const int OFFSET = 50;
 const int BOARD_SIZE = 15;
+const int INF = 99999999;
 
 int board[BOARD_SIZE][BOARD_SIZE] = { 0 };
 int currentPlayer = 1; // 1:黑棋(人), 2:白棋(AI)
 
-// --- 核心逻辑：胜负判断 ---
+// ==================== 核心升级：Zobrist 哈希与置换表 ====================
+uint64_t zobristTable[BOARD_SIZE][BOARD_SIZE][2];
+uint64_t currentHash = 0;
+
+struct TTEntry {
+    int depth;     // 搜索深度
+    int score;     // 评估分数
+    int flag;      // 0: 精确值, 1: 下界(Alpha), 2: 上界(Beta)
+};
+const int TT_SIZE = 1 << 20; // 约 100 万个桶
+TTEntry tt[TT_SIZE];
+
+void initZobrist() {
+    srand((unsigned int)time(0));
+    for (int r = 0; r < BOARD_SIZE; r++) {
+        for (int c = 0; c < BOARD_SIZE; c++) {
+            zobristTable[r][c][0] = ((uint64_t)rand() << 32) | rand();
+            zobristTable[r][c][1] = ((uint64_t)rand() << 32) | rand();
+        }
+    }
+}
+
+// ==================== 核心逻辑：胜负判断 ====================
 bool checkWin(int row, int col, int player) {
     int dirs[4][2] = { {0, 1}, {1, 0}, {1, 1}, {1, -1} };
     for (int i = 0; i < 4; i++) {
@@ -41,7 +65,7 @@ bool checkDraw() {
     return true;
 }
 
-// --- 核心：启发式评分 ---
+// ==================== 启发式评分 ====================
 int evaluateDirection(int r, int c, int dr, int dc, int player) {
     int count = 1;
     int openEnds = 0;
@@ -97,7 +121,6 @@ struct Point {
     int r, c, score;
 };
 
-// 全局评估：计算当前局面对 AI (2) 的有利程度
 int evaluateBoard() {
     int scoreAI = 0, scoreHuman = 0;
     for (int r = 0; r < BOARD_SIZE; r++) {
@@ -106,10 +129,9 @@ int evaluateBoard() {
             else if (board[r][c] == 1) scoreHuman += evaluatePoint(r, c, 1);
         }
     }
-    return scoreAI - (int)(scoreHuman * 1.2); // 修复类型转换警告
+    return scoreAI - (int)(scoreHuman * 1.2);
 }
 
-// 生成候选步
 std::vector<Point> generateMoves() {
     std::vector<Point> moves;
     for (int r = 0; r < BOARD_SIZE; r++) {
@@ -117,54 +139,76 @@ std::vector<Point> generateMoves() {
             if (board[r][c] == 0 && hasNeighbor(r, c)) {
                 int scoreSelf = evaluatePoint(r, c, 2);
                 int scoreOpp = evaluatePoint(r, c, 1);
-                moves.push_back({ r, c, scoreSelf + (int)(scoreOpp * 1.2) }); // 修复类型转换警告
+                moves.push_back({ r, c, scoreSelf + (int)(scoreOpp * 1.2) });
             }
         }
     }
     std::sort(moves.begin(), moves.end(), [](const Point& a, const Point& b) {
         return a.score > b.score;
         });
-
     if (moves.size() > 12) moves.resize(12);
     return moves;
 }
 
-// 极小化极大搜索算法
+// ==================== 核心搜索算法 (Minimax + 置换表) ====================
 int minimax(int depth, int alpha, int beta, bool isMax) {
+    // 1. 查表：如果当前局面算过了，直接返回
+    uint64_t index = currentHash & (TT_SIZE - 1);
+    if (tt[index].depth >= depth) {
+        if (tt[index].flag == 0) return tt[index].score;
+        if (tt[index].flag == 1 && tt[index].score > alpha) alpha = tt[index].score;
+        if (tt[index].flag == 2 && tt[index].score < beta) beta = tt[index].score;
+        if (alpha >= beta) return tt[index].score;
+    }
+
     if (depth == 0) return evaluateBoard();
 
     std::vector<Point> moves = generateMoves();
     if (moves.empty()) return evaluateBoard();
 
+    int bestScore = isMax ? -INF : INF;
+
     if (isMax) {
-        int maxEval = -99999999;
         for (auto& move : moves) {
             board[move.r][move.c] = 2;
-            int eval = minimax(depth - 1, alpha, beta, false);
-            board[move.r][move.c] = 0;
+            currentHash ^= zobristTable[move.r][move.c][1];
 
-            maxEval = (std::max)(maxEval, eval); // 防宏冲突
-            alpha = (std::max)(alpha, eval);     // 防宏冲突
+            int eval = minimax(depth - 1, alpha, beta, false);
+
+            board[move.r][move.c] = 0;
+            currentHash ^= zobristTable[move.r][move.c][1];
+
+            bestScore = (std::max)(bestScore, eval);
+            alpha = (std::max)(alpha, eval);
             if (beta <= alpha) break;
         }
-        return maxEval;
     }
     else {
-        int minEval = 99999999;
         for (auto& move : moves) {
             board[move.r][move.c] = 1;
-            int eval = minimax(depth - 1, alpha, beta, true);
-            board[move.r][move.c] = 0;
+            currentHash ^= zobristTable[move.r][move.c][0];
 
-            minEval = (std::min)(minEval, eval); // 防宏冲突
-            beta = (std::min)(beta, eval);       // 防宏冲突
+            int eval = minimax(depth - 1, alpha, beta, true);
+
+            board[move.r][move.c] = 0;
+            currentHash ^= zobristTable[move.r][move.c][0];
+
+            bestScore = (std::min)(bestScore, eval);
+            beta = (std::min)(beta, eval);
             if (beta <= alpha) break;
         }
-        return minEval;
     }
+
+    // 2. 存表
+    int flag = 0;
+    if (bestScore <= alpha) flag = 2;
+    else if (bestScore >= beta) flag = 1;
+    tt[index] = { depth, bestScore, flag };
+
+    return bestScore;
 }
 
-// --- 正式 AI 决策（加入迭代加深） ---
+// ==================== 迭代加深 ====================
 Point aiMove() {
     bool empty = true;
     for (int r = 0; r < BOARD_SIZE; r++)
@@ -172,7 +216,7 @@ Point aiMove() {
             if (board[r][c] != 0) empty = false;
     if (empty) return { 7, 7 };
 
-    Point bestMove = { -1, -1, -99999999 };
+    Point bestMove = { -1, -1, -INF };
     auto startTime = std::chrono::high_resolution_clock::now();
 
     for (int d = 2; d <= 6; d += 2) {
@@ -180,14 +224,18 @@ Point aiMove() {
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count();
         if (elapsed > 1500) break;
 
-        int currentBestScore = -99999999;
-        Point currentBestMove = { -1, -1, -99999999 };
+        int currentBestScore = -INF;
+        Point currentBestMove = { -1, -1, -INF };
 
         std::vector<Point> moves = generateMoves();
         for (auto& move : moves) {
             board[move.r][move.c] = 2;
-            int score = minimax(d - 1, -99999999, 99999999, false);
+            currentHash ^= zobristTable[move.r][move.c][1];
+
+            int score = minimax(d - 1, -INF, INF, false);
+
             board[move.r][move.c] = 0;
+            currentHash ^= zobristTable[move.r][move.c][1];
 
             if (score > currentBestScore) {
                 currentBestScore = score;
@@ -201,7 +249,7 @@ Point aiMove() {
     return bestMove;
 }
 
-// --- 界面绘制与主函数 ---
+// ==================== 界面绘制 ====================
 void drawBoard() {
     setbkcolor(RGB(230, 190, 140));
     cleardevice();
@@ -226,7 +274,9 @@ void drawStone(int row, int col, int player) {
     fillcircle(x, y, GRID_SIZE / 2 - 2);
 }
 
+// ==================== 主函数 ====================
 int main() {
+    initZobrist();
     initgraph(660, 660);
     BeginBatchDraw();
     drawBoard();
@@ -239,6 +289,7 @@ int main() {
 
             if (move.r != -1) {
                 board[move.r][move.c] = 2;
+                currentHash ^= zobristTable[move.r][move.c][1];
                 drawStone(move.r, move.c, 2);
                 FlushBatchDraw();
 
@@ -264,6 +315,7 @@ int main() {
 
                 if (row >= 0 && row < BOARD_SIZE && col >= 0 && col < BOARD_SIZE && board[row][col] == 0) {
                     board[row][col] = 1;
+                    currentHash ^= zobristTable[row][col][0];
                     drawStone(row, col, 1);
                     FlushBatchDraw();
 
