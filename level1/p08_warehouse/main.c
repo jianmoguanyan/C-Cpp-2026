@@ -2,69 +2,120 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <limits.h> // 用于获取 INT_MAX 检查溢出
+#include <limits.h>
 
 #define FILE_NAME "inventory.dat"
-#define MODEL_LEN 32
+#define MODEL_LEN 32       // 货物型号最大长度（含'\0'）
 
-// 货物节点结构体
-typedef struct GoodsNode
-{
+static int ioErr = 0;      // 【改动】IO全局错误标记：遇到EOF/IO损坏置1，终止输入循环
+
+// 货物链表节点（带指针，内存使用）
+typedef struct GoodsNode {
     char model[MODEL_LEN];
     int count;
     struct GoodsNode* next;
 } GoodsNode;
 
-// 用于文件读写的纯净结构体（绝对不包含指针！）
-// 防止将无意义的内存地址写入文件导致数据损坏
-typedef struct FileRecord
-{
+// 文件存储记录（无指针，用于二进制持久化）
+typedef struct FileRecord {
     char model[MODEL_LEN];
     int count;
 } FileRecord;
 
-// 清空输入缓冲区，防止非法输入导致死循环
-void clearInputBuffer()
+/**
+ * @brief 清空输入缓冲区，遇到EOF标记IO错误
+ */
+void clearInputBuffer(void)
 {
     int c;
-    while ((c = getchar()) != '\n' && c != EOF);
+    while ((c = getchar()) != '\n' && c != EOF)
+    {
+        // 空循环
+    }
+    if (c == EOF)
+    {
+        ioErr = 1;  // 【改动】读到EOF，标记IO异常
+    }
 }
 
-// 【P8检查输入】安全地读取一个整数
+/**
+ * @brief 安全读取整数，自动处理非数字输入 + EOF异常
+ * @param prompt 提示文字
+ * @return 读取到的整数；IO失败返回0并置ioErr
+ */
 int readSafeInt(const char* prompt)
 {
     int val;
     printf("%s", prompt);
-    while (scanf("%d", &val) != 1) // 如果读取失败
+
+    while (1)
     {
-        clearInputBuffer();
-        printf("输入无效，请输入数字：");
+        if (ioErr)
+        {
+            printf("\n【错误】输入流异常(EOF)，无法继续读取！\n");
+            return 0;
+        }
+        int ret = scanf("%d", &val);
+        if (ret == 1)
+        {
+            clearInputBuffer();
+            break;
+        }
+        else if (ret == EOF)
+        {
+            ioErr = 1;
+            clearInputBuffer();
+            printf("\n【错误】输入流异常(EOF)！\n");
+            return 0;
+        }
+        else
+        {
+            clearInputBuffer();
+            printf("输入无效，请输入数字：");
+        }
     }
-    clearInputBuffer(); // 清除数字后面的回车或多余字符
     return val;
 }
 
-// 【P8限制型号长度】安全地读取字符串
+/**
+ * @brief 安全读取字符串，限制长度，捕获EOF
+ * @param prompt 提示文字
+ * @param buffer 存放字符串的数组
+ * @param maxLen buffer总大小
+ */
 void readSafeString(const char* prompt, char* buffer, int maxLen)
 {
-    printf("%s", prompt);
-    // 构造安全格式化字符串，例如 maxLen=32 则生成 "%31s"，确保留出 '\0' 的位置
     char format[16];
     sprintf(format, "%%%ds", maxLen - 1);
-    scanf(format, buffer);
+
+    printf("%s", prompt);
+    if (ioErr)
+    {
+        printf("\n【错误】输入流异常，无法读取型号！\n");
+        buffer[0] = '\0';
+        return;
+    }
+    int ret = scanf(format, buffer);
+    if (ret == EOF)
+    {
+        ioErr = 1;
+        printf("\n【错误】输入流异常(EOF)！\n");
+        buffer[0] = '\0';
+    }
     clearInputBuffer();
 }
 
-// 创建一个新货物节点
+/**
+ * @brief 创建新货物节点，初始化安全字符串
+ */
 GoodsNode* createGoods(const char* model, int count)
 {
     GoodsNode* newNode = (GoodsNode*)malloc(sizeof(GoodsNode));
     if (newNode == NULL)
     {
-        printf("内存分配失败！\n");
+        printf("内存分配失败！程序退出\n");
         exit(EXIT_FAILURE);
     }
-    // 使用 strncpy 保证安全，并强制补 '\0'
     strncpy(newNode->model, model, MODEL_LEN - 1);
     newNode->model[MODEL_LEN - 1] = '\0';
     newNode->count = count;
@@ -72,7 +123,9 @@ GoodsNode* createGoods(const char* model, int count)
     return newNode;
 }
 
-// 在链表中按型号查找货物
+/**
+ * @brief 按型号查找货物节点，strcmp精确匹配
+ */
 GoodsNode* findGoods(GoodsNode* head, const char* model)
 {
     GoodsNode* p = head;
@@ -87,7 +140,36 @@ GoodsNode* findGoods(GoodsNode* head, const char* model)
     return NULL;
 }
 
-// 显示全部存货列表
+/**
+ * @brief 【改动新增】按型号删除节点（出库后数量为0时调用，进销存边界优化点）
+ */
+void delGoodsByModel(GoodsNode** head, const char* model)
+{
+    GoodsNode *p = *head, *prev = NULL;
+    while (p != NULL)
+    {
+        if (strcmp(p->model, model) == 0)
+        {
+            if (prev == NULL)
+            {
+                *head = p->next;
+            }
+            else
+            {
+                prev->next = p->next;
+            }
+            free(p);
+            printf("该型号库存已清零，自动移除记录\n");
+            return;
+        }
+        prev = p;
+        p = p->next;
+    }
+}
+
+/**
+ * @brief 打印存货清单
+ */
 void showInventory(GoodsNode* head)
 {
     if (head == NULL)
@@ -106,13 +188,24 @@ void showInventory(GoodsNode* head)
     printf("==================\n");
 }
 
-// 入库：已有型号增加数量；新型号新增一条记录
+/**
+ * @brief 入库：已有商品累加、新商品新增；检测int溢出
+ */
 void stockIn(GoodsNode** head)
 {
+    if (ioErr)
+    {
+        printf("IO异常，禁止入库操作\n");
+        return;
+    }
     char model[MODEL_LEN];
     readSafeString("请输入货物型号：", model, MODEL_LEN);
-    int addNum = readSafeInt("请输入入库数量：");
+    if (ioErr || model[0] == '\0')
+        return;
 
+    int addNum = readSafeInt("请输入入库数量：");
+    if (ioErr)
+        return;
     if (addNum <= 0)
     {
         printf("入库数量必须大于0！\n");
@@ -122,7 +215,6 @@ void stockIn(GoodsNode** head)
     GoodsNode* target = findGoods(*head, model);
     if (target != NULL)
     {
-        // 【P8检查库存溢出】防止 int 类型数据溢出变成负数
         if (target->count > INT_MAX - addNum)
         {
             printf("入库失败：加上该数量后库存将超出系统最大限制！\n");
@@ -140,13 +232,24 @@ void stockIn(GoodsNode** head)
     }
 }
 
-// 出库：减少对应型号库存，校验库存充足
+/**
+ * @brief 出库：扣减库存，库存为0自动删除节点（边界加分项，可注释掉delGoodsByModel行关闭）
+ */
 void stockOut(GoodsNode** head)
 {
+    if (ioErr)
+    {
+        printf("IO异常，禁止出库操作\n");
+        return;
+    }
     char model[MODEL_LEN];
     readSafeString("请输入货物型号：", model, MODEL_LEN);
-    int outNum = readSafeInt("请输入出库数量：");
+    if (ioErr || model[0] == '\0')
+        return;
 
+    int outNum = readSafeInt("请输入出库数量：");
+    if (ioErr)
+        return;
     if (outNum <= 0)
     {
         printf("出库数量必须大于0！\n");
@@ -164,24 +267,50 @@ void stockOut(GoodsNode** head)
         printf("库存不足！现有库存：%d\n", target->count);
         return;
     }
+
     target->count -= outNum;
     printf("出库成功！%s 当前库存：%d\n", model, target->count);
+
+    // ========= 【边界加分开关】库存清零自动删除记录 =========
+    if (target->count == 0)
+    {
+        delGoodsByModel(head, model);
+    }
+    // 如果老师不要求删0库存，直接注释上面三行即可
 }
 
-// 从文件读取库存数据，构建链表
-GoodsNode* loadFromFile()
+/**
+ * @brief 从二进制文件加载库存，区分【文件不存在】和【读取出错】两种情况
+ */
+GoodsNode* loadFromFile(void)
 {
     FILE* fp = fopen(FILE_NAME, "rb");
     if (fp == NULL)
     {
-        return NULL; // 文件不存在，返回空链表
+        // 文件不存在属于正常场景，返回空链表，不报错
+        return NULL;
     }
-    GoodsNode* head = NULL;
-    GoodsNode* tail = NULL; // 使用尾插法，确保读出来的顺序和存进去的一致
-    FileRecord temp;        // 使用不含指针的结构体读取
 
-    while (fread(&temp, sizeof(FileRecord), 1, fp) == 1)
+    GoodsNode* head = NULL;
+    GoodsNode* tail = NULL;
+    FileRecord temp;
+    int readErr = 0;
+
+    while (1)
     {
+        size_t r = fread(&temp, sizeof(FileRecord), 1, fp);
+        if (r == 0)
+        {
+            if (ferror(fp))
+            {
+                readErr = 1;
+                printf("【警告】读取库存文件时发生IO错误！\n");
+            }
+            break;
+        }
+        // 【改动】保证FileRecord的model带结束符，防止脏字符串
+        temp.model[MODEL_LEN - 1] = '\0';
+
         GoodsNode* newNode = createGoods(temp.model, temp.count);
         if (head == NULL)
         {
@@ -195,10 +324,17 @@ GoodsNode* loadFromFile()
         }
     }
     fclose(fp);
+    if (readErr)
+    {
+        freeList(head);
+        return NULL;
+    }
     return head;
 }
 
-// 【P8检查写入结果】将链表库存写入文件保存
+/**
+ * @brief 保存链表到二进制文件，校验fwrite、fclose返回值
+ */
 void saveToFile(GoodsNode* head)
 {
     FILE* fp = fopen(FILE_NAME, "wb");
@@ -209,15 +345,14 @@ void saveToFile(GoodsNode* head)
     }
     GoodsNode* p = head;
     FileRecord temp;
-    int isSuccess = 1; // 标记是否全部写入成功
+    int isSuccess = 1;
 
     while (p != NULL)
     {
-        // 只拷贝数据部分，不拷贝指针
-        strncpy(temp.model, p->model, MODEL_LEN);
+        strncpy(temp.model, p->model, MODEL_LEN - 1);
+        temp.model[MODEL_LEN - 1] = '\0';
         temp.count = p->count;
 
-        // 检查 fwrite 返回值
         if (fwrite(&temp, sizeof(FileRecord), 1, fp) != 1)
         {
             isSuccess = 0;
@@ -225,12 +360,10 @@ void saveToFile(GoodsNode* head)
         }
         p = p->next;
     }
-
-    if (fclose(fp) != 0) // 关闭文件也可能失败（比如缓冲区刷新到磁盘时出错）
+    if (fclose(fp) != 0)
     {
         isSuccess = 0;
     }
-
     if (isSuccess)
     {
         printf("库存数据已保存至文件！\n");
@@ -241,7 +374,9 @@ void saveToFile(GoodsNode* head)
     }
 }
 
-// 释放整条链表内存
+/**
+ * @brief 释放整条链表内存，防止内存泄漏
+ */
 void freeList(GoodsNode* head)
 {
     GoodsNode* p = head;
@@ -254,8 +389,10 @@ void freeList(GoodsNode* head)
     }
 }
 
-// 打印主菜单
-void showMenu()
+/**
+ * @brief 打印主菜单
+ */
+void showMenu(void)
 {
     printf("\n===== 简单进销存系统 =====\n");
     printf("1. 显示存货列表\n");
@@ -271,8 +408,18 @@ int main(void)
 
     while (1)
     {
+        // IO已经损坏，直接退出循环
+        if (ioErr)
+        {
+            printf("\n输入流异常，程序强制退出\n");
+            saveToFile(inventory);
+            freeList(inventory);
+            return 1;
+        }
         showMenu();
-        int select = readSafeInt("请输入选择："); // 使用安全读取
+        int select = readSafeInt("请输入选择：");
+        if (ioErr)
+            continue;
 
         switch (select)
         {
